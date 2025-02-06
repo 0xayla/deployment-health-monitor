@@ -1,38 +1,18 @@
+use anyhow::Result;
 use clap::Parser;
+use deployment_health_monitor::cli::Args;
+use deployment_health_monitor::monitor::HealthMonitor;
 use log::info;
 
-#[derive(Parser)]
-#[command(author, version, about, long_about = None)]
-struct Cli {
-    /// Configuration file path
-    #[arg(short, long, default_value = "config.toml")]
-    config: String,
-    
-    /// Verbose logging
-    #[arg(short, long)]
-    verbose: bool,
-}
-
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+async fn main() -> Result<()> {
+    env_logger::init();
     
-    // Initialize logger
-    if cli.verbose {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug")).init();
-    } else {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    }
+    let args = Args::parse();
+    info!("Starting deployment health monitor with config: {}", args.config);
     
-    info!("Starting deployment health monitor");
-    info!("Using configuration file: {}", cli.config);
-    
-    // TODO: Load configuration
-    // TODO: Initialize monitoring system
-    // TODO: Start health check loops
-    
-    println!("Deployment Health Monitor v{}", env!("CARGO_PKG_VERSION"));
-    println!("Configuration: {}", cli.config);
+    let monitor = HealthMonitor::new(&args.config).await?;
+    monitor.run().await?;
     
     Ok(())
 }
