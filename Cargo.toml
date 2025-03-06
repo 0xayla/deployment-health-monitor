@@ -2,17 +2,25 @@
 name = "deployment-health-monitor"
 version = "0.1.0"
 edition = "2021"
-authors = ["Your Name <your.email@example.com>"]
+authors = ["Your Name <you@example.com>"]
 description = "A lightweight tool that monitors application health metrics and deployment status across multiple environments"
 license = "MIT"
 repository = "https://github.com/username/deployment-health-monitor"
 
 [dependencies]
+clap = { version = "4.4", features = ["derive"] }
+tokio = { version = "1.35", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
-toml = "0.8"
-tokio = { version = "1.0", features = ["full"] }
-reqwest = { version = "0.11", features = ["json"] }
+serde_json = "1.0"
+config = "0.13"
 log = "0.4"
 env_logger = "0.10"
-anyhow = "1.0"
-thiserror = "1.0"
+requests = "0.2"
+chrono = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+tokio-test = "0.4"
+
+[[bin]]
+name = "dhm"
+path = "src/main.rs"
