@@ -2,25 +2,24 @@
 name = "deployment-health-monitor"
 version = "0.1.0"
 edition = "2021"
-authors = ["Your Name <you@example.com>"]
+authors = ["Your Name <your.email@example.com>"]
 description = "A lightweight tool that monitors application health metrics and deployment status across multiple environments"
 license = "MIT"
-repository = "https://github.com/username/deployment-health-monitor"
+repository = "https://github.com/your-username/deployment-health-monitor"
+keywords = ["monitoring", "health-check", "deployment", "metrics"]
+categories = ["web-programming", "command-line-utilities"]
 
 [dependencies]
-clap = { version = "4.4", features = ["derive"] }
-tokio = { version = "1.35", features = ["full"] }
+tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-config = "0.13"
+serde_yaml = "0.9"
+reqwest = { version = "0.11", features = ["json"] }
+clap = { version = "4.0", features = ["derive"] }
 log = "0.4"
 env_logger = "0.10"
-requests = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
+thiserror = "1.0"
 
 [dev-dependencies]
 tokio-test = "0.4"
-
-[[bin]]
-name = "dhm"
-path = "src/main.rs"
