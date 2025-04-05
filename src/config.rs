@@ -2,140 +2,149 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use thiserror::Error;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Error, Debug)]
+pub enum ConfigError {
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("YAML parsing error: {0}")]
+    Yaml(#[from] serde_yaml::Error),
+    #[error("Validation error: {0}")]
+    Validation(String),
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Config {
     pub environments: HashMap<String, Environment>,
-    pub global_settings: GlobalSettings,
+    pub alerts: AlertConfig,
+    pub monitoring: MonitoringConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Environment {
     pub name: String,
-    pub health_endpoints: Vec<HealthEndpoint>,
-    pub deployment_config: Option<DeploymentConfig>,
-    pub alert_settings: AlertSettings,
+    pub endpoints: Vec<Endpoint>,
+    pub deployment_tool: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HealthEndpoint {
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct Endpoint {
     pub name: String,
     pub url: String,
-    pub method: HttpMethod,
-    pub expected_status: u16,
+    pub health_path: String,
     pub timeout_seconds: u64,
-    pub headers: Option<HashMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeploymentConfig {
-    pub tool: DeploymentTool,
-    pub config: HashMap<String, String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AlertSettings {
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct AlertConfig {
     pub enabled: bool,
-    pub failure_threshold: u32,
-    pub recovery_threshold: u32,
-    pub notification_channels: Vec<NotificationChannel>,
+    pub webhook_url: Option<String>,
+    pub email: Option<String>,
+    pub thresholds: ThresholdConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GlobalSettings {
-    pub check_interval_seconds: u64,
-    pub max_concurrent_checks: usize,
-    pub log_level: String,
-    pub metrics_retention_days: u32,
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ThresholdConfig {
+    pub response_time_ms: u64,
+    pub error_rate_percent: f64,
+    pub consecutive_failures: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum HttpMethod {
-    GET,
-    POST,
-    PUT,
-    HEAD,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum DeploymentTool {
-    Kubernetes,
-    Docker,
-    Ansible,
-    Terraform,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum NotificationChannel {
-    Slack { webhook_url: String },
-    Email { recipients: Vec<String> },
-    Webhook { url: String, headers: Option<HashMap<String, String>> },
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct MonitoringConfig {
+    pub interval_seconds: u64,
+    pub retry_attempts: u32,
+    pub timeout_seconds: u64,
 }
 
 impl Config {
-    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| ConfigError::FileRead(e.to_string()))?;
-        
-        serde_yaml::from_str(&content)
-            .map_err(|e| ConfigError::Parse(e.to_string()))
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(path)?;
+        let mut config: Config = serde_yaml::from_str(&content)?;
+        config.validate()?;
+        Ok(config)
     }
-    
-    pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
-        let content = serde_yaml::to_string(self)
-            .map_err(|e| ConfigError::Serialize(e.to_string()))?;
-        
-        fs::write(path, content)
-            .map_err(|e| ConfigError::FileWrite(e.to_string()))
-    }
-    
-    pub fn default() -> Self {
-        let mut environments = HashMap::new();
-        
-        environments.insert(
-            "production".to_string(),
-            Environment {
-                name: "production".to_string(),
-                health_endpoints: vec![
-                    HealthEndpoint {
-                        name: "api-health".to_string(),
-                        url: "https://api.example.com/health".to_string(),
-                        method: HttpMethod::GET,
-                        expected_status: 200,
-                        timeout_seconds: 30,
-                        headers: None,
-                    }
-                ],
-                deployment_config: None,
-                alert_settings: AlertSettings {
-                    enabled: true,
-                    failure_threshold: 3,
-                    recovery_threshold: 2,
-                    notification_channels: vec![],
-                },
-            }
-        );
-        
-        Config {
-            environments,
-            global_settings: GlobalSettings {
-                check_interval_seconds: 60,
-                max_concurrent_checks: 10,
-                log_level: "info".to_string(),
-                metrics_retention_days: 30,
-            },
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.environments.is_empty() {
+            return Err(ConfigError::Validation(
+                "At least one environment must be configured".to_string(),
+            ));
         }
+
+        for (env_name, env) in &self.environments {
+            if env.endpoints.is_empty() {
+                return Err(ConfigError::Validation(
+                    format!("Environment '{}' must have at least one endpoint", env_name),
+                ));
+            }
+
+            for endpoint in &env.endpoints {
+                if endpoint.url.is_empty() {
+                    return Err(ConfigError::Validation(
+                        format!("Endpoint '{}' must have a valid URL", endpoint.name),
+                    ));
+                }
+
+                if endpoint.timeout_seconds == 0 {
+                    return Err(ConfigError::Validation(
+                        format!("Endpoint '{}' timeout must be greater than 0", endpoint.name),
+                    ));
+                }
+            }
+        }
+
+        if self.monitoring.interval_seconds == 0 {
+            return Err(ConfigError::Validation(
+                "Monitoring interval must be greater than 0".to_string(),
+            ));
+        }
+
+        if self.alerts.thresholds.error_rate_percent < 0.0 || self.alerts.thresholds.error_rate_percent > 100.0 {
+            return Err(ConfigError::Validation(
+                "Error rate threshold must be between 0 and 100".to_string(),
+            ));
+        }
+
+        Ok(())
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigError {
-    #[error("Failed to read config file: {0}")]
-    FileRead(String),
-    #[error("Failed to write config file: {0}")]
-    FileWrite(String),
-    #[error("Failed to parse config: {0}")]
-    Parse(String),
-    #[error("Failed to serialize config: {0}")]
-    Serialize(String),
+impl Default for Config {
+    fn default() -> Self {
+        let mut environments = HashMap::new();
+        environments.insert(
+            "development".to_string(),
+            Environment {
+                name: "development".to_string(),
+                endpoints: vec![Endpoint {
+                    name: "api".to_string(),
+                    url: "http://localhost:8080".to_string(),
+                    health_path: "/health".to_string(),
+                    timeout_seconds: 30,
+                }],
+                deployment_tool: "docker".to_string(),
+            },
+        );
+
+        Self {
+            environments,
+            alerts: AlertConfig {
+                enabled: false,
+                webhook_url: None,
+                email: None,
+                thresholds: ThresholdConfig {
+                    response_time_ms: 5000,
+                    error_rate_percent: 5.0,
+                    consecutive_failures: 3,
+                },
+            },
+            monitoring: MonitoringConfig {
+                interval_seconds: 60,
+                retry_attempts: 3,
+                timeout_seconds: 30,
+            },
+        }
+    }
 }
