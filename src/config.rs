@@ -2,148 +2,133 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use thiserror::Error;
 
-#[derive(Error, Debug)]
-pub enum ConfigError {
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("YAML parsing error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
-    #[error("Validation error: {0}")]
-    Validation(String),
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub environments: HashMap<String, Environment>,
-    pub alerts: AlertConfig,
-    pub monitoring: MonitoringConfig,
+    pub global: GlobalConfig,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Environment {
     pub name: String,
-    pub endpoints: Vec<Endpoint>,
-    pub deployment_tool: String,
+    pub endpoint: String,
+    pub health_check_path: String,
+    pub deployment_service: Option<String>,
+    pub thresholds: MetricThresholds,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct Endpoint {
-    pub name: String,
-    pub url: String,
-    pub health_path: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalConfig {
+    pub check_interval_seconds: u64,
+    pub alert_cooldown_minutes: u64,
+    pub max_retries: u32,
     pub timeout_seconds: u64,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct AlertConfig {
-    pub enabled: bool,
-    pub webhook_url: Option<String>,
-    pub email: Option<String>,
-    pub thresholds: ThresholdConfig,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct ThresholdConfig {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricThresholds {
     pub response_time_ms: u64,
     pub error_rate_percent: f64,
-    pub consecutive_failures: u32,
+    pub cpu_usage_percent: f64,
+    pub memory_usage_percent: f64,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct MonitoringConfig {
-    pub interval_seconds: u64,
-    pub retry_attempts: u32,
-    pub timeout_seconds: u64,
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("Failed to read config file: {0}")]
+    FileRead(#[from] std::io::Error),
+    #[error("Failed to parse config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("Invalid environment configuration: {env}")]
+    InvalidEnvironment { env: String },
+    #[error("Missing required field: {field}")]
+    MissingField { field: String },
 }
 
 impl Config {
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path)?;
-        let mut config: Config = serde_yaml::from_str(&content)?;
+        let mut config: Config = toml::from_str(&content)?;
+        
+        // Validate configuration
         config.validate()?;
+        
         Ok(config)
     }
-
+    
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.environments.is_empty() {
-            return Err(ConfigError::Validation(
-                "At least one environment must be configured".to_string(),
-            ));
+        // Validate global config
+        if self.global.check_interval_seconds == 0 {
+            return Err(ConfigError::MissingField {
+                field: "global.check_interval_seconds must be > 0".to_string(),
+            });
         }
-
-        for (env_name, env) in &self.environments {
-            if env.endpoints.is_empty() {
-                return Err(ConfigError::Validation(
-                    format!("Environment '{}' must have at least one endpoint", env_name),
-                ));
+        
+        // Validate environments
+        for (key, env) in &self.environments {
+            if env.name.is_empty() {
+                return Err(ConfigError::InvalidEnvironment {
+                    env: format!("{}: name cannot be empty", key),
+                });
             }
-
-            for endpoint in &env.endpoints {
-                if endpoint.url.is_empty() {
-                    return Err(ConfigError::Validation(
-                        format!("Endpoint '{}' must have a valid URL", endpoint.name),
-                    ));
-                }
-
-                if endpoint.timeout_seconds == 0 {
-                    return Err(ConfigError::Validation(
-                        format!("Endpoint '{}' timeout must be greater than 0", endpoint.name),
-                    ));
-                }
+            
+            if env.endpoint.is_empty() {
+                return Err(ConfigError::InvalidEnvironment {
+                    env: format!("{}: endpoint cannot be empty", key),
+                });
+            }
+            
+            // Validate URL format
+            if !env.endpoint.starts_with("http://") && !env.endpoint.starts_with("https://") {
+                return Err(ConfigError::InvalidEnvironment {
+                    env: format!("{}: endpoint must start with http:// or https://", key),
+                });
+            }
+            
+            // Validate thresholds
+            if env.thresholds.error_rate_percent < 0.0 || env.thresholds.error_rate_percent > 100.0 {
+                return Err(ConfigError::InvalidEnvironment {
+                    env: format!("{}: error_rate_percent must be between 0 and 100", key),
+                });
             }
         }
-
-        if self.monitoring.interval_seconds == 0 {
-            return Err(ConfigError::Validation(
-                "Monitoring interval must be greater than 0".to_string(),
-            ));
-        }
-
-        if self.alerts.thresholds.error_rate_percent < 0.0 || self.alerts.thresholds.error_rate_percent > 100.0 {
-            return Err(ConfigError::Validation(
-                "Error rate threshold must be between 0 and 100".to_string(),
-            ));
-        }
-
+        
         Ok(())
+    }
+    
+    pub fn get_environment(&self, name: &str) -> Option<&Environment> {
+        self.environments.get(name)
     }
 }
 
 impl Default for Config {
     fn default() -> Self {
         let mut environments = HashMap::new();
+        
         environments.insert(
-            "development".to_string(),
+            "production".to_string(),
             Environment {
-                name: "development".to_string(),
-                endpoints: vec![Endpoint {
-                    name: "api".to_string(),
-                    url: "http://localhost:8080".to_string(),
-                    health_path: "/health".to_string(),
-                    timeout_seconds: 30,
-                }],
-                deployment_tool: "docker".to_string(),
-            },
-        );
-
-        Self {
-            environments,
-            alerts: AlertConfig {
-                enabled: false,
-                webhook_url: None,
-                email: None,
-                thresholds: ThresholdConfig {
-                    response_time_ms: 5000,
-                    error_rate_percent: 5.0,
-                    consecutive_failures: 3,
+                name: "Production".to_string(),
+                endpoint: "https://api.example.com".to_string(),
+                health_check_path: "/health".to_string(),
+                deployment_service: Some("kubernetes".to_string()),
+                thresholds: MetricThresholds {
+                    response_time_ms: 500,
+                    error_rate_percent: 1.0,
+                    cpu_usage_percent: 80.0,
+                    memory_usage_percent: 85.0,
                 },
             },
-            monitoring: MonitoringConfig {
-                interval_seconds: 60,
-                retry_attempts: 3,
-                timeout_seconds: 30,
+        );
+        
+        Self {
+            environments,
+            global: GlobalConfig {
+                check_interval_seconds: 30,
+                alert_cooldown_minutes: 5,
+                max_retries: 3,
+                timeout_seconds: 10,
             },
         }
     }
