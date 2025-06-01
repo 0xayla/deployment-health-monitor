@@ -1,112 +1,138 @@
-use std::time::Duration;
-use serde::{Deserialize, Serialize};
-use tokio::time::sleep;
+use std::time::{Duration, Instant};
+use tokio::time::timeout;
+use crate::config::Config;
+use crate::metrics::MetricValue;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HealthStatus {
-    pub service_name: String,
-    pub environment: String,
-    pub is_healthy: bool,
-    pub response_time_ms: u64,
-    pub last_checked: chrono::DateTime<chrono::Utc>,
-    pub error_message: Option<String>,
+#[derive(Debug, Clone)]
+pub struct HealthCheck {
+    pub endpoint: String,
+    pub timeout: Duration,
+    pub expected_status: u16,
 }
 
 #[derive(Debug, Clone)]
-pub struct HealthChecker {
-    pub timeout: Duration,
-    pub retry_count: u32,
+pub struct HealthStatus {
+    pub is_healthy: bool,
+    pub response_time: Duration,
+    pub status_code: Option<u16>,
+    pub error_message: Option<String>,
+    pub timestamp: Instant,
 }
 
-impl Default for HealthChecker {
-    fn default() -> Self {
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RETRIES: usize = 3;
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+impl HealthCheck {
+    pub fn new(endpoint: String) -> Self {
         Self {
-            timeout: Duration::from_secs(10),
-            retry_count: 3,
-        }
-    }
-}
-
-impl HealthChecker {
-    pub fn new(timeout: Duration, retry_count: u32) -> Self {
-        Self {
-            timeout,
-            retry_count,
+            endpoint,
+            timeout: DEFAULT_TIMEOUT,
+            expected_status: 200,
         }
     }
 
-    pub async fn check_health(&self, endpoint: &str, service_name: &str, environment: &str) -> HealthStatus {
-        let start_time = std::time::Instant::now();
-        let mut last_error = None;
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
 
-        for attempt in 0..=self.retry_count {
-            if attempt > 0 {
-                sleep(Duration::from_millis(500 * attempt as u64)).await;
-            }
+    pub fn with_expected_status(mut self, status: u16) -> Self {
+        self.expected_status = status;
+        self
+    }
 
-            match self.perform_health_check(endpoint).await {
-                Ok(_) => {
-                    let response_time = start_time.elapsed().as_millis() as u64;
-                    return HealthStatus {
-                        service_name: service_name.to_string(),
-                        environment: environment.to_string(),
-                        is_healthy: true,
-                        response_time_ms: response_time,
-                        last_checked: chrono::Utc::now(),
-                        error_message: None,
-                    };
-                }
-                Err(e) => {
-                    last_error = Some(e.to_string());
+    pub async fn check_health(&self) -> HealthStatus {
+        let start_time = Instant::now();
+        
+        for attempt in 1..=MAX_RETRIES {
+            match self.perform_check().await {
+                Ok(status) => return status,
+                Err(error) => {
+                    if attempt == MAX_RETRIES {
+                        return HealthStatus {
+                            is_healthy: false,
+                            response_time: start_time.elapsed(),
+                            status_code: None,
+                            error_message: Some(format!("Failed after {} attempts: {}", MAX_RETRIES, error)),
+                            timestamp: start_time,
+                        };
+                    }
+                    tokio::time::sleep(RETRY_DELAY).await;
                 }
             }
         }
-
-        let response_time = start_time.elapsed().as_millis() as u64;
-        HealthStatus {
-            service_name: service_name.to_string(),
-            environment: environment.to_string(),
-            is_healthy: false,
-            response_time_ms: response_time,
-            last_checked: chrono::Utc::now(),
-            error_message: last_error,
-        }
+        
+        // This should never be reached due to the loop above
+        unreachable!()
     }
 
-    async fn perform_health_check(&self, endpoint: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Placeholder for actual HTTP health check implementation
-        // This would use reqwest or similar HTTP client
-        if endpoint.contains("fail") {
-            return Err("Health check failed".into());
-        }
+    async fn perform_check(&self) -> Result<HealthStatus, String> {
+        let start_time = Instant::now();
         
-        // Simulate network delay
-        sleep(Duration::from_millis(100)).await;
-        Ok(())
+        let client = reqwest::Client::builder()
+            .timeout(self.timeout)
+            .build()
+            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+
+        let response_result = timeout(
+            self.timeout,
+            client.get(&self.endpoint).send()
+        ).await;
+
+        let response = match response_result {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
+                return Ok(HealthStatus {
+                    is_healthy: false,
+                    response_time: start_time.elapsed(),
+                    status_code: None,
+                    error_message: Some(format!("HTTP request failed: {}", e)),
+                    timestamp: start_time,
+                });
+            },
+            Err(_) => {
+                return Ok(HealthStatus {
+                    is_healthy: false,
+                    response_time: self.timeout,
+                    status_code: None,
+                    error_message: Some("Request timed out".to_string()),
+                    timestamp: start_time,
+                });
+            }
+        };
+
+        let status_code = response.status().as_u16();
+        let response_time = start_time.elapsed();
+        let is_healthy = status_code == self.expected_status;
+
+        Ok(HealthStatus {
+            is_healthy,
+            response_time,
+            status_code: Some(status_code),
+            error_message: if !is_healthy {
+                Some(format!("Expected status {}, got {}", self.expected_status, status_code))
+            } else {
+                None
+            },
+            timestamp: start_time,
+        })
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_health_checker_success() {
-        let checker = HealthChecker::default();
-        let status = checker.check_health("http://example.com/health", "test-service", "production").await;
-        
-        assert!(status.is_healthy);
-        assert_eq!(status.service_name, "test-service");
-        assert_eq!(status.environment, "production");
-        assert!(status.error_message.is_none());
+pub async fn check_environment_health(config: &Config) -> Result<Vec<HealthStatus>, Box<dyn std::error::Error>> {
+    let mut health_statuses = Vec::new();
+    
+    for environment in &config.environments {
+        for endpoint in &environment.endpoints {
+            let health_check = HealthCheck::new(endpoint.url.clone())
+                .with_timeout(Duration::from_secs(endpoint.timeout_seconds))
+                .with_expected_status(endpoint.expected_status.unwrap_or(200));
+            
+            let status = health_check.check_health().await;
+            health_statuses.push(status);
+        }
     }
-
-    #[tokio::test]
-    async fn test_health_checker_failure() {
-        let checker = HealthChecker::default();
-        let status = checker.check_health("http://fail.com/health", "test-service", "staging").await;
-        
-        assert!(!status.is_healthy);
-        assert!(status.error_message.is_some());
-    }
+    
+    Ok(health_statuses)
 }
