@@ -3,19 +3,20 @@ name = "deployment-health-monitor"
 version = "0.1.0"
 edition = "2021"
 authors = ["Your Name <your.email@example.com>"]
-description = "A lightweight tool that monitors application health metrics and deployment status across multiple environments"
-license = "MIT"
+description = "A lightweight tool that monitors application health metrics and deployment status"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/yourusername/deployment-health-monitor"
+keywords = ["monitoring", "health", "deployment", "metrics"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
+tokio = { version = "1.0", features = ["full"] }
 reqwest = { version = "0.11", features = ["json"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.0", features = ["derive"] }
+thiserror = "1.0"
 log = "0.4"
 env_logger = "0.10"
-thiserror = "1.0"
-anyhow = "1.0"
