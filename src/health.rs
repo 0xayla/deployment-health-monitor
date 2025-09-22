@@ -1,216 +1,171 @@
-use crate::config::EnvironmentConfig;
-use crate::metrics::{MetricValue, MetricType};
+use crate::config::Config;
+use crate::metrics::{MetricValue, MetricsCollector};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::error::Error;
-use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time;
 
-#[derive(Debug, Clone)]
-pub struct HealthCheck {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthStatus {
     pub environment: String,
     pub service: String,
-    pub status: HealthStatus,
+    pub status: ServiceStatus,
     pub metrics: HashMap<String, MetricValue>,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub last_updated: u64,
     pub error_message: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum HealthStatus {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ServiceStatus {
     Healthy,
     Warning,
     Critical,
     Unknown,
 }
 
-#[derive(Debug)]
-pub enum HealthError {
-    InvalidMetricValue(String),
-    ServiceUnavailable(String),
-    ConfigurationError(String),
-    ParseError(String),
+pub struct HealthChecker {
+    config: Config,
+    metrics_collector: MetricsCollector,
 }
 
-impl fmt::Display for HealthError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HealthError::InvalidMetricValue(msg) => write!(f, "Invalid metric value: {}", msg),
-            HealthError::ServiceUnavailable(msg) => write!(f, "Service unavailable: {}", msg),
-            HealthError::ConfigurationError(msg) => write!(f, "Configuration error: {}", msg),
-            HealthError::ParseError(msg) => write!(f, "Parse error: {}", msg),
+impl HealthChecker {
+    pub fn new(config: Config) -> Self {
+        let metrics_collector = MetricsCollector::new(config.clone());
+        Self {
+            config,
+            metrics_collector,
         }
     }
-}
 
-impl Error for HealthError {}
+    pub async fn check_health(&self, environment: &str, service: &str) -> HealthStatus {
+        let metrics = match self.metrics_collector.collect_metrics(environment, service).await {
+            Ok(m) => m,
+            Err(e) => {
+                return HealthStatus {
+                    environment: environment.to_string(),
+                    service: service.to_string(),
+                    status: ServiceStatus::Unknown,
+                    metrics: HashMap::new(),
+                    last_updated: current_timestamp(),
+                    error_message: Some(format!("Failed to collect metrics: {}", e)),
+                };
+            }
+        };
 
-pub struct HealthMonitor {
-    environments: Vec<EnvironmentConfig>,
-}
-
-impl HealthMonitor {
-    pub fn new(environments: Vec<EnvironmentConfig>) -> Self {
-        Self { environments }
+        let status = self.evaluate_health(&metrics);
+        
+        HealthStatus {
+            environment: environment.to_string(),
+            service: service.to_string(),
+            status,
+            metrics,
+            last_updated: current_timestamp(),
+            error_message: None,
+        }
     }
 
-    pub async fn check_all_environments(&self) -> Vec<HealthCheck> {
-        let mut checks = Vec::new();
-        
-        for env in &self.environments {
-            match self.check_environment(env).await {
-                Ok(env_checks) => checks.extend(env_checks),
-                Err(e) => {
-                    eprintln!("Error checking environment {}: {}", env.name, e);
-                    checks.push(HealthCheck {
-                        environment: env.name.clone(),
-                        service: "system".to_string(),
-                        status: HealthStatus::Unknown,
-                        metrics: HashMap::new(),
-                        timestamp: chrono::Utc::now(),
-                        error_message: Some(e.to_string()),
-                    });
+    fn evaluate_health(&self, metrics: &HashMap<String, MetricValue>) -> ServiceStatus {
+        let mut critical_count = 0;
+        let mut warning_count = 0;
+        let mut total_checks = 0;
+
+        for (metric_name, metric_value) in metrics {
+            // Skip null or invalid metric values
+            let value = match self.extract_numeric_value(metric_value) {
+                Some(v) => v,
+                None => {
+                    // Log warning for null/invalid metrics but don't fail health check
+                    eprintln!("Warning: Null or invalid metric value for {}: {:?}", metric_name, metric_value);
+                    continue;
+                }
+            };
+
+            if let Some(thresholds) = self.config.metric_thresholds.get(metric_name) {
+                total_checks += 1;
+                
+                if value >= thresholds.critical {
+                    critical_count += 1;
+                } else if value >= thresholds.warning {
+                    warning_count += 1;
                 }
             }
         }
-        
-        checks
-    }
 
-    async fn check_environment(&self, env: &EnvironmentConfig) -> Result<Vec<HealthCheck>, HealthError> {
-        let mut checks = Vec::new();
-        
-        for service in &env.services {
-            let check = self.check_service(env, service).await?;
-            checks.push(check);
+        // If no valid metrics were found, return Unknown status
+        if total_checks == 0 {
+            return ServiceStatus::Unknown;
         }
-        
-        Ok(checks)
+
+        if critical_count > 0 {
+            ServiceStatus::Critical
+        } else if warning_count > 0 {
+            ServiceStatus::Warning
+        } else {
+            ServiceStatus::Healthy
+        }
     }
 
-    async fn check_service(&self, env: &EnvironmentConfig, service: &str) -> Result<HealthCheck, HealthError> {
-        let mut metrics = HashMap::new();
-        let mut status = HealthStatus::Healthy;
-        let mut error_message = None;
+    fn extract_numeric_value(&self, metric_value: &MetricValue) -> Option<f64> {
+        match metric_value {
+            MetricValue::Float(f) => {
+                if f.is_finite() && !f.is_nan() {
+                    Some(*f)
+                } else {
+                    None
+                }
+            },
+            MetricValue::Integer(i) => Some(*i as f64),
+            MetricValue::String(s) => {
+                // Try to parse string as number
+                s.trim().parse::<f64>().ok().and_then(|f| {
+                    if f.is_finite() && !f.is_nan() {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                })
+            },
+            MetricValue::Boolean(b) => Some(if *b { 1.0 } else { 0.0 }),
+            MetricValue::Null => None,
+        }
+    }
 
-        // Simulate fetching metrics from service endpoint
-        match self.fetch_service_metrics(env, service).await {
-            Ok(raw_metrics) => {
-                for (key, raw_value) in raw_metrics {
-                    match self.parse_metric_value(&raw_value) {
-                        Ok(metric_value) => {
-                            metrics.insert(key.clone(), metric_value.clone());
-                            
-                            // Check if metric exceeds thresholds
-                            if let Some(threshold_status) = self.check_metric_threshold(&key, &metric_value, env) {
-                                if threshold_status == HealthStatus::Critical {
-                                    status = HealthStatus::Critical;
-                                } else if threshold_status == HealthStatus::Warning && status == HealthStatus::Healthy {
-                                    status = HealthStatus::Warning;
-                                }
-                            }
+    pub async fn start_monitoring(&self) {
+        let mut interval = time::interval(Duration::from_secs(self.config.check_interval));
+
+        loop {
+            interval.tick().await;
+
+            for env_config in &self.config.environments {
+                for service in &env_config.services {
+                    let health_status = self.check_health(&env_config.name, &service.name).await;
+                    
+                    // Log health status
+                    match health_status.status {
+                        ServiceStatus::Critical => {
+                            eprintln!("CRITICAL: {} in {} is unhealthy", service.name, env_config.name);
                         }
-                        Err(e) => {
-                            eprintln!("Failed to parse metric '{}' with value '{}': {}", key, raw_value, e);
-                            status = HealthStatus::Warning;
-                            if error_message.is_none() {
-                                error_message = Some(format!("Failed to parse metrics: {}", e));
-                            }
+                        ServiceStatus::Warning => {
+                            println!("WARNING: {} in {} has warnings", service.name, env_config.name);
+                        }
+                        ServiceStatus::Healthy => {
+                            println!("OK: {} in {} is healthy", service.name, env_config.name);
+                        }
+                        ServiceStatus::Unknown => {
+                            println!("UNKNOWN: {} in {} status unknown: {}", 
+                                service.name, env_config.name, 
+                                health_status.error_message.unwrap_or_else(|| "No metrics available".to_string()));
                         }
                     }
                 }
             }
-            Err(e) => {
-                status = HealthStatus::Critical;
-                error_message = Some(e.to_string());
-            }
         }
-
-        Ok(HealthCheck {
-            environment: env.name.clone(),
-            service: service.to_string(),
-            status,
-            metrics,
-            timestamp: chrono::Utc::now(),
-            error_message,
-        })
-    }
-
-    fn parse_metric_value(&self, raw_value: &str) -> Result<MetricValue, HealthError> {
-        // Handle empty or whitespace-only values
-        let trimmed = raw_value.trim();
-        if trimmed.is_empty() {
-            return Err(HealthError::ParseError("Empty metric value".to_string()));
-        }
-
-        // Try parsing as integer first
-        if let Ok(int_val) = trimmed.parse::<i64>() {
-            return Ok(MetricValue::Integer(int_val));
-        }
-
-        // Try parsing as float
-        if let Ok(float_val) = trimmed.parse::<f64>() {
-            if float_val.is_finite() {
-                return Ok(MetricValue::Float(float_val));
-            } else {
-                return Err(HealthError::ParseError("Invalid float value (NaN or infinite)".to_string()));
-            }
-        }
-
-        // Handle boolean values
-        match trimmed.to_lowercase().as_str() {
-            "true" | "1" | "yes" | "on" => return Ok(MetricValue::Boolean(true)),
-            "false" | "0" | "no" | "off" => return Ok(MetricValue::Boolean(false)),
-            _ => {}
-        }
-
-        // Handle percentage values
-        if trimmed.ends_with('%') {
-            let percent_str = &trimmed[..trimmed.len() - 1];
-            if let Ok(percent_val) = percent_str.parse::<f64>() {
-                if percent_val.is_finite() && percent_val >= 0.0 && percent_val <= 100.0 {
-                    return Ok(MetricValue::Percentage(percent_val));
-                }
-            }
-            return Err(HealthError::ParseError(format!("Invalid percentage value: {}", raw_value)));
-        }
-
-        // Handle duration values (simplified)
-        if trimmed.ends_with("ms") {
-            let duration_str = &trimmed[..trimmed.len() - 2];
-            if let Ok(duration_val) = duration_str.parse::<u64>() {
-                return Ok(MetricValue::Duration(std::time::Duration::from_millis(duration_val)));
-            }
-            return Err(HealthError::ParseError(format!("Invalid duration value: {}", raw_value)));
-        }
-
-        // Default to string if nothing else matches
-        Ok(MetricValue::String(trimmed.to_string()))
-    }
-
-    async fn fetch_service_metrics(&self, _env: &EnvironmentConfig, _service: &str) -> Result<HashMap<String, String>, HealthError> {
-        // Simulate fetching metrics from actual service
-        // In real implementation, this would make HTTP requests to service endpoints
-        let mut metrics = HashMap::new();
-        metrics.insert("cpu_usage".to_string(), "45.2%".to_string());
-        metrics.insert("memory_usage".to_string(), "78.5%".to_string());
-        metrics.insert("response_time".to_string(), "150ms".to_string());
-        metrics.insert("error_rate".to_string(), "0.5%".to_string());
-        metrics.insert("active_connections".to_string(), "42".to_string());
-        metrics.insert("is_healthy".to_string(), "true".to_string());
-        
-        Ok(metrics)
-    }
-
-    fn check_metric_threshold(&self, _metric_name: &str, _value: &MetricValue, _env: &EnvironmentConfig) -> Option<HealthStatus> {
-        // Simplified threshold checking - in real implementation would use configured thresholds
-        None
     }
 }
 
-pub fn format_health_status(status: &HealthStatus) -> String {
-    match status {
-        HealthStatus::Healthy => "✅ Healthy".to_string(),
-        HealthStatus::Warning => "⚠️  Warning".to_string(),
-        HealthStatus::Critical => "❌ Critical".to_string(),
-        HealthStatus::Unknown => "❓ Unknown".to_string(),
-    }
+fn current_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_else(|_| Duration::from_secs(0))
+        .as_secs()
 }
