@@ -1,24 +1,19 @@
+use crate::metrics::{Metric, MetricValue};
 use crate::config::Config;
-use crate::environment::Environment;
-use crate::metrics::{HealthMetric, MetricType};
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use crate::{Error, Result};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
-use tokio::time::timeout;
-use tracing::{debug, error, warn};
+use std::time::{Duration, SystemTime};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct HealthCheck {
     pub name: String,
-    pub url: String,
-    pub method: String,
+    pub endpoint: String,
+    pub timeout: Duration,
     pub expected_status: u16,
-    pub timeout_seconds: u64,
-    pub headers: HashMap<String, String>,
+    pub critical: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum HealthStatus {
     Healthy,
     Degraded,
@@ -26,173 +21,165 @@ pub enum HealthStatus {
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HealthResult {
-    pub check_name: String,
+#[derive(Debug, Clone)]
+pub struct HealthReport {
     pub status: HealthStatus,
-    pub response_time_ms: u64,
-    pub status_code: Option<u16>,
-    pub error: Option<String>,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub checks: Vec<CheckResult>,
+    pub timestamp: SystemTime,
+    pub overall_score: f64,
 }
 
-pub struct HealthChecker {
-    client: Client,
+#[derive(Debug, Clone)]
+pub struct CheckResult {
+    pub name: String,
+    pub status: HealthStatus,
+    pub response_time: Duration,
+    pub error: Option<String>,
+    pub metrics: HashMap<String, MetricValue>,
+}
+
+pub struct HealthMonitor {
+    client: reqwest::Client,
     checks: Vec<HealthCheck>,
 }
 
-impl HealthChecker {
-    pub fn new(config: &Config) -> Result<Self, Box<dyn std::error::Error>> {
-        let client = Client::builder()
+impl HealthMonitor {
+    pub fn new(config: &Config) -> Result<Self> {
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .build()?;
+            .build()
+            .map_err(|e| Error::Network(format!("Failed to create HTTP client: {}", e)))?;
 
-        let checks = config.health_checks.clone().unwrap_or_default();
-        
-        Ok(Self {
-            client,
-            checks,
-        })
+        let checks = config.health_checks.iter()
+            .map(|check_config| HealthCheck {
+                name: check_config.name.clone(),
+                endpoint: check_config.endpoint.clone(),
+                timeout: Duration::from_secs(check_config.timeout_seconds),
+                expected_status: check_config.expected_status,
+                critical: check_config.critical,
+            })
+            .collect();
+
+        Ok(Self { client, checks })
     }
 
-    pub async fn run_checks(&self, environment: &Environment) -> Vec<HealthResult> {
+    pub async fn run_health_checks(&self) -> Result<HealthReport> {
         let mut results = Vec::new();
         
         for check in &self.checks {
-            let result = self.execute_check(check, environment).await;
+            let result = self.perform_check(check).await;
             results.push(result);
         }
-        
-        results
+
+        let overall_status = self.calculate_overall_status(&results);
+        let overall_score = self.calculate_health_score(&results);
+
+        Ok(HealthReport {
+            status: overall_status,
+            checks: results,
+            timestamp: SystemTime::now(),
+            overall_score,
+        })
     }
 
-    async fn execute_check(&self, check: &HealthCheck, environment: &Environment) -> HealthResult {
-        let start_time = Instant::now();
-        let check_timeout = Duration::from_secs(check.timeout_seconds);
+    async fn perform_check(&self, check: &HealthCheck) -> CheckResult {
+        let start_time = std::time::Instant::now();
         
-        debug!("Executing health check: {} for environment: {}", check.name, environment.name);
-        
-        let url = check.url.replace("{environment}", &environment.name);
-        
-        let request_future = async {
-            let mut request_builder = match check.method.to_uppercase().as_str() {
-                "GET" => self.client.get(&url),
-                "POST" => self.client.post(&url),
-                "PUT" => self.client.put(&url),
-                "HEAD" => self.client.head(&url),
-                _ => self.client.get(&url),
-            };
-            
-            for (key, value) in &check.headers {
-                request_builder = request_builder.header(key, value);
-            }
-            
-            request_builder.send().await
-        };
-        
-        let result = match timeout(check_timeout, request_future).await {
-            Ok(Ok(response)) => {
-                let response_time = start_time.elapsed().as_millis() as u64;
+        match self.client
+            .get(&check.endpoint)
+            .timeout(check.timeout)
+            .send()
+            .await
+        {
+            Ok(response) => {
+                let response_time = start_time.elapsed();
                 let status_code = response.status().as_u16();
                 
                 let status = if status_code == check.expected_status {
                     HealthStatus::Healthy
-                } else if status_code >= 500 {
+                } else {
                     HealthStatus::Unhealthy
-                } else {
-                    HealthStatus::Degraded
                 };
-                
-                HealthResult {
-                    check_name: check.name.clone(),
+
+                let mut metrics = HashMap::new();
+                metrics.insert("response_time_ms".to_string(), 
+                    MetricValue::Float(response_time.as_millis() as f64));
+                metrics.insert("status_code".to_string(), 
+                    MetricValue::Integer(status_code as i64));
+
+                CheckResult {
+                    name: check.name.clone(),
                     status,
-                    response_time_ms: response_time,
-                    status_code: Some(status_code),
+                    response_time,
                     error: None,
-                    timestamp: chrono::Utc::now(),
-                }
-            },
-            Ok(Err(e)) => {
-                let response_time = start_time.elapsed().as_millis() as u64;
-                let error_message = if e.is_timeout() {
-                    format!("Request timeout after {}s", check.timeout_seconds)
-                } else if e.is_connect() {
-                    format!("Connection error: {}", e)
-                } else {
-                    format!("Request failed: {}", e)
-                };
-                
-                warn!("Health check failed for {}: {}", check.name, error_message);
-                
-                HealthResult {
-                    check_name: check.name.clone(),
-                    status: HealthStatus::Unhealthy,
-                    response_time_ms: response_time,
-                    status_code: None,
-                    error: Some(error_message),
-                    timestamp: chrono::Utc::now(),
-                }
-            },
-            Err(_) => {
-                let response_time = start_time.elapsed().as_millis() as u64;
-                let error_message = format!("Health check timeout after {}s", check.timeout_seconds);
-                
-                error!("Health check timed out for {}: {}", check.name, error_message);
-                
-                HealthResult {
-                    check_name: check.name.clone(),
-                    status: HealthStatus::Unhealthy,
-                    response_time_ms: response_time,
-                    status_code: None,
-                    error: Some(error_message),
-                    timestamp: chrono::Utc::now(),
+                    metrics,
                 }
             }
-        };
-        
-        result
+            Err(e) => {
+                let response_time = start_time.elapsed();
+                let mut metrics = HashMap::new();
+                metrics.insert("response_time_ms".to_string(), 
+                    MetricValue::Float(response_time.as_millis() as f64));
+
+                CheckResult {
+                    name: check.name.clone(),
+                    status: HealthStatus::Unhealthy,
+                    response_time,
+                    error: Some(e.to_string()),
+                    metrics,
+                }
+            }
+        }
     }
 
-    pub fn convert_to_metrics(&self, results: &[HealthResult], environment: &Environment) -> Vec<HealthMetric> {
-        let mut metrics = Vec::new();
-        
-        for result in results {
-            // Response time metric
-            metrics.push(HealthMetric {
-                name: format!("{}_response_time", result.check_name),
-                value: result.response_time_ms as f64,
-                unit: "ms".to_string(),
-                metric_type: MetricType::Gauge,
-                environment: environment.name.clone(),
-                timestamp: result.timestamp,
-                tags: HashMap::from([
-                    ("check".to_string(), result.check_name.clone()),
-                    ("status".to_string(), format!("{:?}", result.status)),
-                ]),
-            });
-            
-            // Health status metric (1 = healthy, 0.5 = degraded, 0 = unhealthy)
-            let health_value = match result.status {
-                HealthStatus::Healthy => 1.0,
-                HealthStatus::Degraded => 0.5,
-                HealthStatus::Unhealthy => 0.0,
-                HealthStatus::Unknown => 0.0,
-            };
-            
-            metrics.push(HealthMetric {
-                name: format!("{}_health_status", result.check_name),
-                value: health_value,
-                unit: "status".to_string(),
-                metric_type: MetricType::Gauge,
-                environment: environment.name.clone(),
-                timestamp: result.timestamp,
-                tags: HashMap::from([
-                    ("check".to_string(), result.check_name.clone()),
-                    ("error".to_string(), result.error.clone().unwrap_or("none".to_string())),
-                ]),
-            });
+    fn calculate_overall_status(&self, results: &[CheckResult]) -> HealthStatus {
+        let critical_checks: Vec<_> = results.iter()
+            .zip(&self.checks)
+            .filter(|(_, check)| check.critical)
+            .map(|(result, _)| result)
+            .collect();
+
+        // If any critical check is unhealthy, overall status is unhealthy
+        if critical_checks.iter().any(|r| r.status == HealthStatus::Unhealthy) {
+            return HealthStatus::Unhealthy;
         }
-        
-        metrics
+
+        let healthy_count = results.iter().filter(|r| r.status == HealthStatus::Healthy).count();
+        let total_count = results.len();
+
+        if total_count == 0 {
+            HealthStatus::Unknown
+        } else if healthy_count == total_count {
+            HealthStatus::Healthy
+        } else if healthy_count as f64 / total_count as f64 >= 0.7 {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Unhealthy
+        }
+    }
+
+    fn calculate_health_score(&self, results: &[CheckResult]) -> f64 {
+        if results.is_empty() {
+            return 0.0;
+        }
+
+        let total_weight: f64 = self.checks.iter()
+            .map(|check| if check.critical { 2.0 } else { 1.0 })
+            .sum();
+
+        let weighted_score: f64 = results.iter()
+            .zip(&self.checks)
+            .map(|(result, check)| {
+                let base_score = match result.status {
+                    HealthStatus::Healthy => 1.0,
+                    HealthStatus::Degraded => 0.5,
+                    HealthStatus::Unhealthy | HealthStatus::Unknown => 0.0,
+                };
+                let weight = if check.critical { 2.0 } else { 1.0 };
+                base_score * weight
+            })
+            .sum();
+
+        (weighted_score / total_weight) * 100.0
     }
 }
